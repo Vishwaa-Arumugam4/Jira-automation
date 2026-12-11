@@ -12,8 +12,9 @@ from unittest.mock import patch
 import requests
 
 from infra_layer.adapters.atlassian.client import JiraClient
-from infra_layer.adapters.atlassian.auth import AuthUtils
 from app.release_orchestrator import main
+from app.create_release_page import main as create_release_page
+from app.models.release_profile import PolarisReleaseProfile, PartnerAPIReleaseProfile, TransformersReleaseProfile
 from app.constants import POLARIS_RELEASE_PAGE_PARENT_ID, DEFAULT_POLARIS_PAGE_TITLE
 from app.release_notes_builder.notes_builder import ReleaseNotesBuilder
 from app.validation import InputValidationError
@@ -21,6 +22,77 @@ from infra_layer.adapters.atlassian.utils import ConfluenceUtils
 
 
 class InitializationTests(unittest.TestCase):
+    def test_profiles_select_the_same_title_for_creation_and_release_updates(self):
+        for tag, profile_class in (
+            ("Polaris-v1", PolarisReleaseProfile),
+            ("PAPI-v1", PartnerAPIReleaseProfile),
+            ("Transformers-v1", TransformersReleaseProfile),
+        ):
+            with self.subTest(tag=tag), patch(
+                "app.create_release_page.ConfluenceClient"
+            ), patch(
+                "app.release_orchestrator.ConfluenceClient"
+            ), patch(
+                "app.release_orchestrator.JiraClient"
+            ), patch(
+                "app.release_orchestrator.JiraAadpter"
+            ) as jira, patch(
+                "infra_layer.adapters.atlassian.api_client.requests.request"
+            ) as request:
+                profile = profile_class()
+                source_adf = ConfluenceUtils().get_upcoming_release_template()
+                request.return_value.json.side_effect = [
+                    {"id": "102"},
+                    {"results": [{"id": "102", "title": profile.confluence_page_name}]},
+                    {"body": {"atlas_doc_format": {"value": json.dumps(source_adf)}}},
+                    {"version": {"number": 7}},
+                ]
+                jira.return_value.check_jira_issue_fix_version.return_value = False
+                jira.return_value.check_jira_project_fix_version.return_value = True
+
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(create_release_page(tag), 0)
+                    self.assertEqual(main(
+                        ["abc123 Merge pull request #1 from team/feature/CPES-10"],
+                        tag,
+                    ), 0)
+
+                self.assertEqual(
+                    [item.kwargs["method"] for item in request.call_args_list],
+                    ["POST", "GET", "GET", "GET", "PUT"],
+                )
+                created_payload = request.call_args_list[0].kwargs["json"]
+                updated_payload = request.call_args_list[-1].kwargs["json"]
+                self.assertEqual(created_payload["title"], profile.confluence_page_name)
+                self.assertEqual(updated_payload["title"], profile.confluence_page_name)
+                self.assertEqual(
+                    json.loads(created_payload["body"]["value"]), source_adf
+                )
+                jira.return_value.check_jira_project_fix_version.assert_called_once_with(
+                    project_id=11639, version_name=tag,
+                )
+
+    @patch("app.create_release_page.ConfluenceClient")
+    @patch("app.release_orchestrator.ConfluenceClient")
+    @patch("app.release_orchestrator.JiraClient")
+    def test_invalid_profile_routing_fails_before_authentication(
+        self, jira, confluence, creation_client
+    ):
+        for commits, tag, error_type in (
+            ([], "Unknown-v1", InputValidationError),
+            ([], "Polaris", InputValidationError),
+            (["abc123 Merge pull request #1 from team/feature/VP-10"], "Polaris-v1", KeyError),
+            (["abc123 Merge pull request #1 from team/feature/VP-10"], "PAPI-v1", InputValidationError),
+        ):
+            with self.subTest(tag=tag, commits=commits):
+                with self.assertRaises(error_type):
+                    main(commits, tag)
+        with self.assertRaises(InputValidationError):
+            create_release_page("Unknown-v1")
+        jira.assert_not_called()
+        confluence.assert_not_called()
+        creation_client.assert_not_called()
+
     @patch("app.release_orchestrator.ConfluenceAdapter")
     @patch("app.release_orchestrator.ReleaseOrchestrator")
     @patch("app.release_orchestrator.ConfluenceClient")
@@ -41,14 +113,18 @@ class InitializationTests(unittest.TestCase):
         with patch(
             "app.release_orchestrator.ReleaseNotesBuilder", wraps=ReleaseNotesBuilder
         ) as builder:
-            status = main([], "v1")
+            status = main([], "Polaris-v1")
 
         self.assertEqual(status, 0)
-        service.get_child_page.assert_called_once_with(POLARIS_RELEASE_PAGE_PARENT_ID)
+        service.get_child_page.assert_called_once_with(
+            POLARIS_RELEASE_PAGE_PARENT_ID,
+            page_title=PolarisReleaseProfile().confluence_page_name,
+        )
         service.get_page_atlas_doc_format_content.assert_called_once_with("102")
         builder.assert_called_once_with(source_adf=expected)
         config = orchestrator.call_args.args[0]
         self.assertIs(config.confluence_service, service)
+        self.assertIsInstance(config.release_profile, PolarisReleaseProfile)
         self.assertIsInstance(config.notes_builder, ReleaseNotesBuilder)
         self.assertEqual(config.notes_builder._source_adf_json, expected)
         self.assertEqual(config.notes_builder._source_adf_json["type"], "doc")
@@ -56,22 +132,17 @@ class InitializationTests(unittest.TestCase):
         orchestrator.return_value.execute.assert_called_once_with()
 
     @patch("infra_layer.adapters.atlassian.auth.requests.post")
-    def test_invalid_credentials_fail_before_authentication_without_echoing_values(self, post):
-        for field in ("client_id", "client_secret"):
-            for value in (None, 1, "", " ", "private-value\n", " private-value"):
-                with self.subTest(field=field, value=value):
-                    credentials = {"client_id": "client", "client_secret": "secret"}
-                    credentials[field] = value
-                    with self.assertRaisesRegex(ValueError, field) as caught:
-                        JiraClient(**credentials)
-                    self.assertNotIn("private-value", str(caught.exception))
-        post.assert_not_called()
+    def test_credentials_are_sent_without_local_text_validation(self, post):
+        error = requests.HTTPError("Unauthorized")
+        post.return_value.raise_for_status.side_effect = error
 
-    def test_invalid_tokens_cannot_be_used_in_headers(self):
-        for token in (None, 1, "", " ", "token\r\nInjected: value"):
-            with self.subTest(token=token):
-                with self.assertRaisesRegex(ValueError, "access_token"):
-                    AuthUtils().get_auth_headers(token)
+        with self.assertRaises(requests.HTTPError) as caught:
+            JiraClient(client_id="", client_secret=" ")
+
+        self.assertIs(caught.exception, error)
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["auth"], ("", " "))
+        post.return_value.json.assert_not_called()
 
     def test_orchestrator_can_run_as_package_module(self):
         result = subprocess.run(
@@ -82,10 +153,14 @@ class InitializationTests(unittest.TestCase):
                 """
 import runpy
 from unittest.mock import call, patch
+from infra_layer.adapters.atlassian.utils import ConfluenceUtils
 
-with patch("requests.sessions.Session.request", side_effect=AssertionError("Unexpected HTTP request")):
+with patch("requests.sessions.Session.request", side_effect=AssertionError("Unexpected HTTP request")), patch("infra_layer.adapters.atlassian.client.ConfluenceClient"), patch("infra_layer.adapters.atlassian.confluence.ConfluenceAdapter") as confluence:
+    confluence.return_value.get_page_atlas_doc_format_content.return_value = ConfluenceUtils().get_upcoming_release_template()
+    confluence.return_value.get_page_version.return_value = 1
     with patch("infra_layer.adapters.atlassian.client.JiraClient") as client_class:
         with patch("infra_layer.adapters.atlassian.jira.JiraAadpter") as adapter_class:
+            adapter_class.return_value.check_jira_issue_fix_version.return_value = False
             try:
                 runpy.run_module("app.release_orchestrator", run_name="__main__")
             except SystemExit as exit:
@@ -94,9 +169,9 @@ with patch("requests.sessions.Session.request", side_effect=AssertionError("Unex
 client_class.assert_called_once_with()
 adapter = adapter_class.return_value
 assert adapter.update_issue_fix_version.call_args_list == [
-    call("CPES-2764", "v2.1.1"),
-    call("CPES-2759", "v2.1.1"),
-    call("CPES-2758", "v2.1.1"),
+    call(issue_id="CPES-2764", version_name="Polaris-v2.17.211"),
+    call(issue_id="CPES-2759", version_name="Polaris-v2.17.211"),
+    call(issue_id="CPES-2758", version_name="Polaris-v2.17.211"),
 ]
 """,
             ],
@@ -159,8 +234,7 @@ class CommandLineValidationTests(unittest.TestCase):
             (None, "v1", "commits"),
             ([valid, None], "v1", "commit 2"),
             ([valid, "invalid"], "v1", "commit 2"),
-            ([valid], None, "current_tag"),
-            ([valid], "", "current_tag"),
+            ([valid], "", "release tag"),
         ]
         for commits, tag, expected in cases:
             with self.subTest(commits=commits, tag=tag):
@@ -191,7 +265,7 @@ class CommandLineValidationTests(unittest.TestCase):
                 output = io.StringIO()
                 with redirect_stderr(output):
                     with self.assertRaises(type(error)) as caught:
-                        main([], "v1")
+                        main([], "Polaris-v1")
                 self.assertIs(caught.exception, error)
                 self.assertEqual(output.getvalue(), "")
 
@@ -207,7 +281,7 @@ class CommandLineValidationTests(unittest.TestCase):
         def verify_jira_update(**kwargs):
             if kwargs["method"] == "PUT":
                 adapter.return_value.update_issue_fix_version.assert_called_once_with(
-                    issue_id="APP-10", version_name="Release 1",
+                    issue_id="CPES-10", version_name="Polaris-v1",
                 )
             return request.return_value
 
@@ -217,7 +291,7 @@ class CommandLineValidationTests(unittest.TestCase):
             "type": "paragraph", "content": [{"type": "text", "text": "Live page note"}],
         })
         request.return_value.json.side_effect = [
-            {"results": [{"id": "102", "title": DEFAULT_POLARIS_PAGE_TITLE}]},
+            {"results": [{"id": "102", "title": PolarisReleaseProfile().confluence_page_name}]},
             {"body": {"atlas_doc_format": {"value": json.dumps(source_adf)}}},
             {"version": {"number": 7}},
         ]
@@ -225,8 +299,8 @@ class CommandLineValidationTests(unittest.TestCase):
         error_output = io.StringIO()
         with redirect_stdout(output), redirect_stderr(error_output):
             status = main(
-                ["abc123 Merge pull request #1 from team/feature/APP-10"],
-                "Release 1",
+                ["abc123 Merge pull request #1 from team/feature/CPES-10"],
+                "Polaris-v1",
             )
         self.assertEqual(status, 0)
         self.assertEqual(error_output.getvalue(), "")
@@ -235,6 +309,7 @@ class CommandLineValidationTests(unittest.TestCase):
         ]
         self.assertEqual(len(updates), 1)
         payload = updates[0].kwargs["json"]
+        self.assertEqual(payload["title"], PolarisReleaseProfile().confluence_page_name)
         self.assertEqual(payload["version"]["number"], 8)
         result = json.loads(payload["body"]["value"])
         table = next(
@@ -244,7 +319,7 @@ class CommandLineValidationTests(unittest.TestCase):
         self.assertEqual(len(table["content"]), 2)
         self.assertEqual(
             table["content"][1]["content"][1]["content"][0]["content"][0]["text"],
-            "APP-10",
+            "CPES-10",
         )
         self.assertEqual(result["content"][-1], source_adf["content"][-1])
         dropdowns = [node for node in result["content"] if node["type"] == "expand"]
@@ -261,20 +336,20 @@ class CommandLineValidationTests(unittest.TestCase):
         )
         adapter.return_value.get_epic_issues.assert_not_called()
         adapter.return_value.update_issue_fix_version.assert_called_once_with(
-            issue_id="APP-10", version_name="Release 1",
+            issue_id="CPES-10", version_name="Polaris-v1",
         )
 
-    def test_module_exits_nonzero_with_original_traceback_for_bad_credentials(self):
+    def test_module_exits_nonzero_with_original_traceback_for_authentication_failure(self):
         result = subprocess.run(
             [
                 sys.executable, "-B", "-c",
                 """
 import runpy
 from unittest.mock import patch
-from app.validation import InputValidationError
+from requests import HTTPError
 
 with patch("infra_layer.adapters.atlassian.client.JiraClient",
-           side_effect=InputValidationError("client_secret must be a non-empty string.")):
+           side_effect=HTTPError("Unauthorized")):
     runpy.run_module("app.release_orchestrator", run_name="__main__")
 """,
             ],
@@ -285,7 +360,7 @@ with patch("infra_layer.adapters.atlassian.client.JiraClient",
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(
-            "InputValidationError: client_secret must be a non-empty string.",
+            "requests.exceptions.HTTPError: Unauthorized",
             result.stderr,
         )
         self.assertIn("Traceback (most recent call last)", result.stderr)

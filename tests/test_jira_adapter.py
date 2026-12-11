@@ -47,6 +47,32 @@ class ApiClientTests(unittest.TestCase):
 
 class JiraAdapterTests(unittest.TestCase):
     @patch("infra_layer.adapters.atlassian.api_client.requests.request")
+    def test_version_operations_use_the_selected_project(self, request):
+        adapter = JiraAadpter(jira_client=Mock(), jira_utils=JiraUtils())
+        request.return_value.json.return_value = [{"name": "Polaris-v1"}]
+        request.return_value.status_code = 201
+
+        self.assertTrue(adapter.check_jira_project_fix_version(10002, "Polaris-v1"))
+        self.assertEqual(request.call_args.kwargs["url"], f"{JIRA_BASE}/project/10002/versions")
+        self.assertTrue(adapter.create_jira_fix_version(10002, "Polaris-v1"))
+        self.assertEqual(request.call_args.kwargs["json"]["projectId"], 10002)
+        self.assertEqual(request.call_args.kwargs["json"]["name"], "Polaris-v1")
+
+    @patch("infra_layer.adapters.atlassian.api_client.requests.request")
+    def test_project_ids_are_sent_without_local_validation(self, request):
+        adapter = JiraAadpter(jira_client=Mock(), jira_utils=JiraUtils())
+        request.return_value.json.return_value = []
+        request.return_value.status_code = 201
+        for project_id in (0, -1):
+            with self.subTest(project_id=project_id):
+                self.assertFalse(adapter.check_jira_project_fix_version(project_id, "Polaris-v1"))
+                self.assertEqual(
+                    request.call_args.kwargs["url"], f"{JIRA_BASE}/project/{project_id}/versions"
+                )
+                self.assertTrue(adapter.create_jira_fix_version(project_id, "Polaris-v1"))
+                self.assertEqual(request.call_args.kwargs["json"]["projectId"], project_id)
+
+    @patch("infra_layer.adapters.atlassian.api_client.requests.request")
     def test_issue_put_uses_the_existing_api_base_and_surfaces_failures(self, request):
         adapter = JiraAadpter(jira_client=Mock(), jira_utils=JiraUtils())
         response = request.return_value
@@ -81,34 +107,50 @@ class JiraAdapterTests(unittest.TestCase):
 
         self.assertEqual(request.call_count, 2)
         first_call, second_call = request.call_args_list
+        self.assertEqual(
+            first_call.kwargs["json"]["jql"],
+            'parent = "APP-30" ORDER BY updated DESC',
+        )
         self.assertNotIn("nextPageToken", first_call.kwargs["json"])
         self.assertEqual(second_call.kwargs["json"]["nextPageToken"], "next-page")
         self.assertEqual(second_call.kwargs["url"], f"{JIRA_BASE.rstrip('/')}/search/jql")
 
     @patch("infra_layer.adapters.atlassian.api_client.requests.request")
-    def test_invalid_issue_and_epic_ids_fail_before_http(self, request):
+    def test_issue_keys_are_sent_without_format_validation(self, request):
         adapter = JiraAadpter(jira_client=Mock(), jira_utils=JiraUtils())
-        for issue_id in (None, 1, "", "app-1", "APP-0", "APP-1/path", 'APP-1" OR 1=1'):
-            for operation in (
-                adapter.get_epic_issues,
-                lambda value: adapter.update_issue_fix_version(value, "v1"),
-                JiraUtils().get_epic_payload,
-            ):
-                with self.subTest(issue_id=issue_id, operation=operation):
-                    with self.assertRaisesRegex(ValueError, "issue|epic"):
-                        operation(issue_id)
-        request.assert_not_called()
+        request.return_value.json.return_value = {"issues": []}
+        for issue_id in ("app-1", "APP-0"):
+            with self.subTest(issue_id=issue_id):
+                adapter.update_issue_fix_version(issue_id, "v1")
+                self.assertEqual(
+                    request.call_args.kwargs["url"], f"{JIRA_BASE}/issue/{issue_id}"
+                )
+                self.assertEqual(adapter.get_epic_issues(issue_id), [])
 
     @patch("infra_layer.adapters.atlassian.api_client.requests.request")
-    def test_invalid_versions_fail_before_lookup(self, request):
+    def test_issue_identifiers_are_encoded_as_request_data(self, request):
         adapter = JiraAadpter(jira_client=Mock(), jira_utils=JiraUtils())
-        for version in (None, 1, "", " ", " v1", "v1 ", "v1\n", "v1\x00"):
+        adapter.update_issue_fix_version("APP-1/path", "v1")
+        self.assertEqual(
+            request.call_args.kwargs["url"], f"{JIRA_BASE}/issue/APP-1%2Fpath"
+        )
+        request.return_value.json.return_value = {"issues": []}
+        adapter.get_epic_issues('APP-1" OR parent = "APP-2')
+        self.assertEqual(
+            request.call_args.kwargs["json"]["jql"],
+            'parent = "APP-1\\" OR parent = \\"APP-2" ORDER BY updated DESC',
+        )
+
+    @patch("infra_layer.adapters.atlassian.api_client.requests.request")
+    def test_version_text_is_sent_to_jira_without_local_validation(self, request):
+        adapter = JiraAadpter(jira_client=Mock(), jira_utils=JiraUtils())
+        for version in ("", " v1 ", "v1\n"):
             with self.subTest(version=version):
-                with self.assertRaisesRegex(ValueError, "version_name"):
-                    adapter.update_issue_fix_version("APP-10", version)
-                with self.assertRaisesRegex(ValueError, "version_name"):
-                    JiraUtils().get_issue_update_payload(version)
-        request.assert_not_called()
+                adapter.update_issue_fix_version("APP-10", version)
+                self.assertEqual(request.call_args.kwargs["json"], {
+                    "update": {"fixVersions": [{"add": {"name": version}}]},
+                })
+        self.assertEqual(request.call_count, 3)
 
     @patch("infra_layer.adapters.atlassian.api_client.requests.request")
     def test_existing_fix_version_skips_update(self, request):

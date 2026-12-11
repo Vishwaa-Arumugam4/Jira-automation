@@ -1,6 +1,5 @@
-from app.validation import validate_issue_key, validate_text
 from datetime import date
-from app.constants import POLARIS_BOILER_PLATE, CONFLUENCE_SPACE_ID, POLARIS_RELEASE_PAGE_PARENT_ID
+from app.constants import POLARIS_BOILER_PLATE, CONFLUENCE_SPACE_ID, POLARIS_RELEASE_PAGE_PARENT_ID, DEFAULT_POLARIS_PAGE_TITLE
 from typing import Dict
 import json
 from pathlib import Path
@@ -8,18 +7,12 @@ from pathlib import Path
 class JiraUtils:
 
     def get_epic_payload(self, epic_id: str) -> dict:
-        validate_issue_key(epic_id, "epic_id")
         return {
-            "jql": (
-                'project = "Content Platform Erebus" '
-                f'AND parent = "{epic_id}" '
-                'ORDER BY updated DESC'
-            ),
+            "jql": f"parent = {json.dumps(epic_id, ensure_ascii=False)} ORDER BY updated DESC",
             "fields": ["summary"],
         }
 
     def get_issue_update_payload(self, version_name: str) -> dict:
-        validate_text(version_name, "version_name")
         return {
             "update": {
                 "fixVersions": [
@@ -28,13 +21,12 @@ class JiraUtils:
             }
         }
 
-    def get_fix_version_create_payload(self, version_name: str) -> dict:
-        validate_text(version_name, "version_name")
+    def get_fix_version_create_payload(self, project_id: int, version_name: str) -> dict:
         return {
             "archived": False,
             "description": "Jira Automation Description",
             "name": f"{version_name}",
-            "projectId": 11639,
+            "projectId": project_id,
             "releaseDate": f"{date.today()}",
             "released": False
         }
@@ -51,12 +43,15 @@ class ConfluenceUtils:
         """Load the source ADF document, not the Confluence request payload."""
         return self._read_json(POLARIS_BOILER_PLATE)
 
-    def get_upcoming_confluence_release_payload(self, space_id: str, parent_page_id: str):
+    def get_upcoming_confluence_release_payload(
+        self, space_id: str, parent_page_id: str,
+        page_title: str = DEFAULT_POLARIS_PAGE_TITLE,
+    ) -> dict:
         polaris_boiler_plate = self.get_upcoming_release_template()
         payload = {
             "spaceId": space_id,
             "status": "current",
-            "title" : "Polaris Upcoming Release",
+            "title" : page_title,
             "parentId" : parent_page_id,
             "body" : {
                 "representation": "atlas_doc_format",
@@ -65,11 +60,14 @@ class ConfluenceUtils:
         }
         return payload
 
-    def get_update_confluence_release_payload(self, page_id: str, payload: Dict, version: int) -> Dict:
+    def get_update_confluence_release_payload(
+        self, page_id: str, payload: Dict, version: int,
+        page_title: str = DEFAULT_POLARIS_PAGE_TITLE,
+    ) -> Dict:
         payload = {
             "id": f"{page_id}",
             "status": "current",
-            "title": "Polaris Upcoming Release",
+            "title": page_title,
             "spaceId": f"{CONFLUENCE_SPACE_ID}",
             "parentId": f"{POLARIS_RELEASE_PAGE_PARENT_ID}",
             "body": {

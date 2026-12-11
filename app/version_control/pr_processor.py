@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from string import hexdigits
 from typing import List, Optional, Tuple
-from app.validation import InputValidationError, validate_issue_key, validate_text
+from app.validation import InputValidationError
 from app.strategies.branch.feature_strategy import FeatureStrategy
 from app.strategies.branch.bug_strategy import BugStrategy
 from app.strategies.branch.epic_strategy import EpicStrategy
@@ -60,19 +60,18 @@ def _parse_merge_message(message: str) -> Tuple[int, str]:
 
 
 def _find_issue_key(ticket: str) -> Optional[str]:
-    project, _, remainder = ticket.partition("-")
-    number = remainder.partition("-")[0]
-    try:
-        return validate_issue_key(f"{project}-{number}")
-    except InputValidationError:
+    project, separator, remainder = ticket.partition("-")
+    if not separator:
         return None
+    number = remainder.partition("-")[0]
+    return f"{project}-{number}"
 
 
 def _parse_branch(source: str) -> Tuple[str, str, str, str]:
     parts = source.split("/")
     if len(parts) < 3 or not all(parts):
         raise InputValidationError("Invalid merge commit branch; expected owner/category/ticket.")
-    invalid_characters = any(char.isspace() or char in "~^:?*[\\" for char in source)
+    invalid_characters = any(char.isspace() or char in "~^:?*[\\\x00" for char in source)
     invalid_parts = any(part.startswith(".") or part.endswith(".lock") for part in parts)
     invalid_sequence = ".." in source or "@{" in source or source.endswith(".")
     if invalid_characters or invalid_parts or invalid_sequence:
@@ -85,7 +84,7 @@ def _parse_branch(source: str) -> Tuple[str, str, str, str]:
 def _parse_commit(commit: str) -> ParsedCommit:
     if not isinstance(commit, str):
         raise InputValidationError("commit must be a non-empty string.")
-    line = validate_text(commit.strip(), "commit")
+    line = commit.strip()
     line, author = _split_author(line)
     header = line.split(maxsplit=1)
     if len(header) != 2:
@@ -143,7 +142,7 @@ class PRProcessor:
                 target = destinations.get(parsed.category)
                 if target is not None:
                     if parsed.issue_key is None:
-                        raise InputValidationError("Missing or invalid Jira issue key in commit.")
+                        raise InputValidationError("Missing Jira issue key in commit.")
                     target.append(parsed.issue_key)
             except InputValidationError as error:
                 raise InputValidationError(f"Invalid commit {index}: {error}") from error

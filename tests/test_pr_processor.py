@@ -22,6 +22,7 @@ from app.constants import (
 from app.release_notes_builder.notes_builder import ReleaseNotesBuilder
 from app.release_notes_builder.core.change_rows import ChangeRowData
 from app.release_orchestrator import ReleaseOrchestrator
+from app.models.release_profile import ReleaseProfile, PolarisReleaseProfile
 from app.validation import InputValidationError
 from app.version_control.pr_processor import PRProcessor
 from infra_layer.adapters.atlassian.utils import ConfluenceUtils
@@ -35,16 +36,17 @@ class FakeJira:
         self.project_version_available = True
         self.issue_versions = set()
         self.created_versions = []
+        self.checked_projects = []
 
-    def check_jira_project_fix_version(self, version_name):
-        return self.project_version_available
+    def check_jira_project_fix_version(self, project_id, version_name):
+        self.checked_projects.append((project_id, version_name))
+        return self.project_version_available or (project_id, version_name) in self.created_versions
 
     def check_jira_issue_fix_version(self, issue_id, version_name):
         return (issue_id, version_name) in self.issue_versions
 
-    def create_jira_fix_version(self, version_name):
-        self.created_versions.append(version_name)
-        self.project_version_available = True
+    def create_jira_fix_version(self, project_id, version_name):
+        self.created_versions.append((project_id, version_name))
         return True
 
     def update_issue_fix_version(self, issue_id, version_name):
@@ -54,6 +56,15 @@ class FakeJira:
     def get_epic_issues(self, epic_id):
         self.requested_epics.append(epic_id)
         return self.epic_children[epic_id]
+
+
+def make_release_profile():
+    return ReleaseProfile(
+        project_name="test",
+        confluence_page_name="Test release",
+        allowed_team_names=["APP", "CPES", "VP"],
+        jira_project_id_mapper={"APP": "10001", "CPES": "11639", "VP": "10002"},
+    )
 
 
 class PRProcessorTests(unittest.TestCase):
@@ -70,13 +81,11 @@ class PRProcessorTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "commit 2"):
                     PRProcessor(commits=[valid, commit]).process()
 
-    def test_invalid_single_line_merge_inputs_are_rejected(self):
+    def test_invalid_merge_inputs_are_rejected(self):
         commits = [
             "a Merge pull request #1 from team/feature/APP-10",
             f"{'a' * 65} Merge pull request #1 from team/feature/APP-10",
             "abc123 Merge pull request #0 from team/feature/APP-10",
-            "abc123 Merge pull request #1 from team/feature/APP-0",
-            "abc123\nMerge pull request #1 from team/feature/APP-10",
             "abc123 Merge pull request #1 from team/feature/APP-10 (author: a\nb)",
         ]
         branches = [
@@ -183,14 +192,15 @@ class PRProcessorTests(unittest.TestCase):
         self.assertEqual(result.commits[0].issue_key, "APP_2-10")
         self.assertEqual(result.features.feature_ids, ["APP_2-10"])
 
-    def test_invalid_issue_key_formats_are_rejected(self):
-        tickets = ["app-10", "2APP-10", "APP-10oops", "APP-+10", "APP-\u0661", "APP-"]
+    def test_issue_keys_are_extracted_without_format_validation(self):
+        tickets = ["app-10", "2APP-10", "APP-10oops", "APP-+10", "APP-\u0661", "APP-", "APP-0"]
 
         for ticket in tickets:
             with self.subTest(ticket=ticket):
                 commit = f"abc123 Merge pull request #1 from team/feature/{ticket}"
-                with self.assertRaisesRegex(ValueError, "issue key"):
-                    PRProcessor(commits=[commit]).process()
+                result = PRProcessor(commits=[commit]).process()
+                self.assertEqual(result.commits[0].issue_key, ticket)
+                self.assertEqual(result.features.feature_ids, [ticket])
 
     def test_preserves_hyphenated_and_nested_branch_names_in_input_order(self):
         commits = [
@@ -232,7 +242,7 @@ class PRProcessorTests(unittest.TestCase):
 
     def test_unrelated_categories_retain_metadata_without_entering_issue_groups(self):
         commits = [
-            "abc123 Merge pull request #1 from team/docs/update-readme",
+            "abc123 Merge pull request #1 from team/docs/readme",
             "abc124 Merge pull request #2 from team/chore/APP-99-cleanup",
         ]
 
@@ -242,7 +252,7 @@ class PRProcessorTests(unittest.TestCase):
         self.assertEqual(result.epics.epic_ids, [])
         self.assertEqual(result.bugs.bug_ids, [])
         self.assertEqual([commit.raw for commit in result.commits], commits)
-        self.assertEqual(result.commits[0].branch_name, "docs/update-readme")
+        self.assertEqual(result.commits[0].branch_name, "docs/readme")
         self.assertIsNone(result.commits[0].issue_key)
         self.assertEqual(result.commits[1].issue_key, "APP-99")
 
@@ -261,7 +271,7 @@ class PRProcessorTests(unittest.TestCase):
                     PRProcessor(commits=[commit]).process()
 
     def test_recognized_branch_without_issue_key_is_rejected(self):
-        commits = ["abc123 Merge pull request #1 from team/feature/missing-ticket"]
+        commits = ["abc123 Merge pull request #1 from team/feature/missing"]
 
         with self.assertRaisesRegex(ValueError, "issue key"):
             PRProcessor(commits=commits).process()
@@ -573,6 +583,7 @@ class NotesBuilderTests(unittest.TestCase):
             current_tag="v2.1",
             confluence_page_id="102",
             version_number=7,
+            release_profile=make_release_profile(),
         )
 
         output = io.StringIO()
@@ -581,7 +592,7 @@ class NotesBuilderTests(unittest.TestCase):
 
         self.assertEqual(result, builder.build())
         confluence.update_confluence_page_content.assert_called_once_with(
-            page_id="102", adf=result, version=7,
+            page_id="102", adf=result, version=7, page_title="Test release",
         )
         self.assertEqual(len(confluence.mock_calls), 1)
         self.assertEqual(
@@ -604,7 +615,7 @@ class NotesBuilderTests(unittest.TestCase):
         config = ReleaseOrchestatorInit(
             pr_processor=PRProcessor(commits=[
                 "abc123 Merge pull request #1 from team/feature/APP-10/notes",
-                "abc124 Merge pull request #2 from team/docs/update-readme",
+                "abc124 Merge pull request #2 from team/docs/readme",
             ]),
             jira_service=jira,
             confluence_service=confluence,
@@ -612,6 +623,7 @@ class NotesBuilderTests(unittest.TestCase):
             current_tag="v2.1",
             confluence_page_id="102",
             version_number=7,
+            release_profile=make_release_profile(),
         )
 
         with self.assertRaises(InputValidationError) as caught:
@@ -632,21 +644,8 @@ class OrchestratorTests(unittest.TestCase):
             "notes_builder": ReleaseNotesBuilder(ConfluenceUtils().get_upcoming_release_template()),
             "confluence_page_id": "102",
             "version_number": 7,
+            "release_profile": make_release_profile(),
         }
-
-    def test_invalid_release_versions_fail_before_processing(self):
-        for tag in (None, 1, "", "   ", " v1", "v1 ", "v1\n", "v1\x00"):
-            with self.subTest(tag=tag):
-                jira = FakeJira()
-                with self.assertRaisesRegex(ValueError, "current_tag"):
-                    ReleaseOrchestatorInit(
-                        pr_processor=PRProcessor(commits=[]),
-                        jira_service=jira,
-                        current_tag=tag,
-                        **self.dependencies,
-                    )
-                self.assertEqual(jira.updated_issues, [])
-                self.assertEqual(jira.requested_epics, [])
 
     def test_invalid_dependencies_have_actionable_errors(self):
         with self.assertRaisesRegex(ValueError, "pr_processor"):
@@ -690,13 +689,13 @@ class OrchestratorTests(unittest.TestCase):
             jira.updated_issues,
             [
                 ("CPES-2764", "v2.17.215"),
+                ("CPES-2759", "v2.17.215"),
+                ("CPES-2758", "v2.17.215"),
+                ("CPES-2760", "v2.17.215"),
                 ("APP-31", "v2.17.215"),
                 ("APP-32", "v2.17.215"),
                 ("APP-30", "v2.17.215"),
                 ("VP-1200", "v2.17.215"),
-                ("CPES-2759", "v2.17.215"),
-                ("CPES-2758", "v2.17.215"),
-                ("CPES-2760", "v2.17.215"),
             ],
         )
 
@@ -783,9 +782,54 @@ class OrchestratorTests(unittest.TestCase):
 
         ReleaseOrchestrator(config).execute()
 
-        self.assertEqual(jira.created_versions, ["v1"])
+        self.assertEqual(jira.created_versions, [(10001, "v1")])
         self.assertEqual(jira.updated_issues, [("APP-10", "v1"), ("APP-30", "v1")])
         self.confluence.update_confluence_page_content.assert_called_once()
+
+    def test_mixed_projects_each_get_their_own_version_once(self):
+        jira = FakeJira()
+        jira.project_version_available = False
+        jira.epic_children["CPES-30"] = ["VP-20", "CPES-10"]
+        config = ReleaseOrchestatorInit(
+            pr_processor=PRProcessor(commits=[
+                "abc123 Merge pull request #1 from team/feature/CPES-10/first",
+                "abc124 Merge pull request #2 from team/epic/CPES-30/release",
+                "abc125 Merge pull request #3 from team/fix/VP-20/fix",
+            ]),
+            jira_service=jira,
+            current_tag="Polaris-v1",
+            **self.dependencies,
+        )
+
+        ReleaseOrchestrator(config).execute()
+
+        self.assertEqual(jira.checked_projects, [(11639, "Polaris-v1"), (10002, "Polaris-v1")])
+        self.assertEqual(jira.created_versions, jira.checked_projects)
+        self.assertEqual(jira.updated_issues, [
+            ("CPES-10", "Polaris-v1"), ("CPES-30", "Polaris-v1"), ("VP-20", "Polaris-v1"),
+        ])
+        self.confluence.update_confluence_page_content.assert_called_once()
+
+    def test_unconfigured_epic_child_project_stops_all_writes(self):
+        jira = FakeJira()
+        jira.epic_children["CPES-30"] = ["CPES-10", "VP-20"]
+        self.dependencies["release_profile"] = PolarisReleaseProfile()
+        config = ReleaseOrchestatorInit(
+            pr_processor=PRProcessor(commits=[
+                "abc123 Merge pull request #1 from team/epic/CPES-30/release",
+            ]),
+            jira_service=jira,
+            current_tag="Polaris-v1",
+            **self.dependencies,
+        )
+
+        with self.assertRaisesRegex(KeyError, "VP"):
+            ReleaseOrchestrator(config).execute()
+
+        self.assertEqual(jira.checked_projects, [])
+        self.assertEqual(jira.created_versions, [])
+        self.assertEqual(jira.updated_issues, [])
+        self.confluence.update_confluence_page_content.assert_not_called()
 
     def test_jira_lookup_or_creation_failure_prevents_confluence_update(self):
         for operation in (

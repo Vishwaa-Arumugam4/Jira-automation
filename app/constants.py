@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from app.validation import InputValidationError, validate_text
+from app.validation import InputValidationError
+from app.models.release_profile import ReleaseProfile
 
 if TYPE_CHECKING:
     from app.version_control.pr_processor import PRProcessor
@@ -18,9 +19,11 @@ class ReleaseOrchestatorInit:
     current_tag : str
     confluence_page_id : str
     version_number : int
+    release_profile: ReleaseProfile
 
     def __post_init__(self) -> None:
-        validate_text(self.current_tag, "current_tag")
+        if not isinstance(self.release_profile, ReleaseProfile):
+            raise InputValidationError("release_profile must be a ReleaseProfile configuration.")
         if not callable(getattr(self.pr_processor, "process", None)):
             raise InputValidationError("pr_processor must provide a callable process method.")
         if not all(
@@ -32,7 +35,6 @@ class ReleaseOrchestatorInit:
             )
 
 #JIRA
-DEV_EB_ENV_NAME = "dev-cntdel-euw2-polaris-eb-env-96"
 REPO_NAME = "cti-cntdel-polaris-app-source"
 BUG_CATEGORY = ["bug-fix", "bugfix", "bug", "fix-bug", "fix", "defect"]
 FEATURE_CATEGORY = ["ft", "feature", "feat"]
@@ -59,3 +61,9 @@ DEFAULT_TRANSFORMERS_PAGE_TITLE = "Upcoming-Transformers-Release"
 EREBUS_JIRA_BOARD_BASE_URL = "https://sky-group.atlassian.net/browse/"
 EREBUS_POLARIS_GITHUB_PR_BASE_URL = "https://github.com/sky-uk/cti-cntdel-polaris-app-source/pull/"
 EREBUS_POLARIS_GITHUB_BRANCH_BASE_URL = "https://github.com/sky-uk/cti-cntdel-polaris-app-source/tree/"
+
+
+JIRA_PROJECT_KEY_MAPPER = {
+    "CPES" : "11639",
+    "VP" : ""
+}

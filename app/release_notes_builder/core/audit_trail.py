@@ -6,7 +6,6 @@ from app.constants import (
     EREBUS_POLARIS_GITHUB_BRANCH_BASE_URL,
     EREBUS_POLARIS_GITHUB_PR_BASE_URL,
 )
-from app.validation import validate_text
 from .change_rows import ChangeRowData, paragraph_content
 
 
@@ -22,7 +21,6 @@ class AuditTrail:
 
     def build(self, change: ChangeRowData, local_id: str) -> List[Dict]:
         """Build an anchored section for the shared audit dropdown."""
-        validate_text(change.audit_trail, "audit trail commit hash")
         ticket = change.jira_ticket.removeprefix(EREBUS_JIRA_BOARD_BASE_URL)
         pr_number = change.pull_request.removeprefix(EREBUS_POLARIS_GITHUB_PR_BASE_URL)
         return [

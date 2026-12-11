@@ -3,7 +3,7 @@ from copy import deepcopy
 from uuid import uuid4
 from .core.change_rows import ChangeRows, ChangeRowData
 from .core.audit_trail import AuditTrail
-from app.validation import InputValidationError, validate_text
+from app.validation import InputValidationError
 from app.version_control.pr_processor import ParsedCommit
 
 class ReleaseNotesBuilder:
@@ -26,7 +26,6 @@ class ReleaseNotesBuilder:
         self, parsed_commit: ParsedCommit, release_tag: str
     ) -> ChangeRowData:
         """Map a ticket-backed commit to row data; reject missing Jira keys."""
-        validate_text(release_tag, "release_tag")
         if parsed_commit.issue_key is None:
             raise InputValidationError(
                 f"Cannot create a change row for PR #{parsed_commit.pr_number}: "
